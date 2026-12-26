@@ -77,13 +77,13 @@ metrics_group!(
         pub snapshot_creation_time_total: HistogramVec,
 
         #[name = spacetime_snapshot_creation_time_inner_sec]
-        #[help = "The time (in seconds) it took to take and store a database snapshot, excluding scheduling overhead"]
+        #[help = "Time to acquire the database lock and capture snapshot state in seconds"]
         #[labels(db: Identity)]
         #[buckets(0.0005, 0.001, 0.005, 0.01, 0.1, 1.0, 5.0, 10.0)]
         pub snapshot_creation_time_inner: HistogramVec,
 
         #[name = spacetime_snapshot_creation_time_fsync_sec]
-        #[help = "The time (in seconds) it took to fsync a database snapshot, excluding scheduling overhead"]
+        #[help = "Time to persist deferred objects, sync files and commit the manifest in seconds"]
         #[labels(db: Identity)]
         #[buckets(0.0005, 0.001, 0.005, 0.01, 0.1, 1.0, 5.0, 10.0)]
         pub snapshot_creation_time_fsync: HistogramVec,

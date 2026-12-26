@@ -228,16 +228,24 @@ impl SnapshotWorkerActor {
     async fn take_snapshot(&self, state: SnapshotDatabaseState) -> anyhow::Result<TxOffset> {
         let timer = self.metrics.snapshot_timing_total.start_timer();
         let inner_timer = self.metrics.snapshot_timing_inner.clone();
+        let sync_timer = self.metrics.snapshot_timing_fsync.clone();
 
         let snapshot_repo = self.snapshot_repo.clone();
         let runtime = self.rt.clone();
 
         let database_identity = self.snapshot_repo.database_identity();
 
-        let maybe_snapshot = runtime
+        let snapshot_offset = runtime
             .spawn_blocking(move || {
-                let _timer = inner_timer.start_timer();
-                Locking::take_snapshot_internal(&state, snapshot_repo.as_ref())
+                let pending = inner_timer
+                    .observe_closure_duration(|| Locking::take_snapshot_internal(&state, snapshot_repo.as_ref()))?;
+                // Never do blocking object writes or fsync on the async worker.
+                let Some((offset, snapshot)) = pending else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let durable = sync_timer.observe_closure_duration(|| snapshot.sync_all())?;
+                assert_eq!(offset, durable);
+                Ok(Some(durable))
             })
             .await
             .with_context(|| format!("error capturing snapshot of database {}", database_identity))?
@@ -247,10 +255,6 @@ impl SnapshotWorkerActor {
                     database_identity
                 )
             })?;
-        let (snapshot_offset, unflushed_snapshot) = maybe_snapshot;
-        self.metrics
-            .snapshot_timing_fsync
-            .observe_closure_duration(|| unflushed_snapshot.sync_all())?;
 
         let elapsed = Duration::from_secs_f64(timer.stop_and_record());
         info!(

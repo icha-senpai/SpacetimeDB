@@ -248,7 +248,7 @@ pub(crate) fn write_blobs<'a>(
     repo: &DirTrie,
     parent: Option<&DirTrie>,
     mut on_write: impl FnMut(BlobEntry),
-    counter: &mut CountCreated,
+    counter: &mut impl ObjectWriter,
     blobs: BlobScan<'a>,
 ) -> Result<(), SnapshotError> {
     let io_error = |hash, cause| SnapshotError::WriteObject {
@@ -258,13 +258,11 @@ pub(crate) fn write_blobs<'a>(
         cause,
     };
     for blob in blobs.iter() {
-        repo.hardlink_or_write(
-            parent,
-            &blob.hash.data,
-            || blob.data().map_err(io::Error::other),
-            counter,
-        )
-        .map_err(|e| io_error(blob.hash, e))?;
+        counter
+            .write_object(repo, parent, ObjectType::Blob(blob.hash), blob.size(), || {
+                blob.data().map_err(io::Error::other)
+            })
+            .map_err(|e| io_error(blob.hash, e))?;
         on_write(BlobEntry {
             hash: blob.hash,
             uses: blob.uses.get() as u32,
@@ -278,7 +276,7 @@ pub(crate) fn write_tables<'a>(
     repo: &DirTrie,
     parent: Option<&DirTrie>,
     mut on_write: impl FnMut(TableEntry),
-    counter: &mut CountCreated,
+    counter: &mut impl ObjectWriter,
     tables: impl Iterator<Item = &'a mut Table>,
 ) -> Result<(), SnapshotError> {
     for table in tables {
@@ -290,18 +288,16 @@ pub(crate) fn write_tables<'a>(
                     let page = page.read();
                     debug_assert!(page.unmodified_hash().copied() == Some(hash));
 
-                    repo.hardlink_or_write(
-                        parent,
-                        hash.as_bytes(),
-                        || bsatn::to_vec(&*page).map_err(io::Error::other),
-                        counter,
-                    )
-                    .map_err(|cause| SnapshotError::WriteObject {
-                        ty: ObjectType::Page(hash),
-                        dest_repo: repo.root().to_path_buf(),
-                        source_repo: parent.map(|src| src.root().to_path_buf()),
-                        cause,
-                    })?;
+                    counter
+                        .write_object(repo, parent, ObjectType::Page(hash), size_of::<Page>() as u64, || {
+                            bsatn::to_vec(&*page).map_err(io::Error::other)
+                        })
+                        .map_err(|cause| SnapshotError::WriteObject {
+                            ty: ObjectType::Page(hash),
+                            dest_repo: repo.root().to_path_buf(),
+                            source_repo: parent.map(|src| src.root().to_path_buf()),
+                            cause,
+                        })?;
 
                     hash
                 }
@@ -317,6 +313,36 @@ pub(crate) fn write_tables<'a>(
     }
 
     Ok(())
+}
+
+pub(crate) trait ObjectWriter {
+    fn write_object<B: AsRef<[u8]>>(
+        &mut self,
+        repo: &DirTrie,
+        parent: Option<&DirTrie>,
+        object: ObjectType,
+        estimated_bytes: u64,
+        contents: impl FnOnce() -> io::Result<B>,
+    ) -> io::Result<()>;
+}
+
+// The ordinary writer remains lazy: a hardlink never needs to read the payload.
+impl ObjectWriter for CountCreated {
+    fn write_object<B: AsRef<[u8]>>(
+        &mut self,
+        repo: &DirTrie,
+        parent: Option<&DirTrie>,
+        object: ObjectType,
+        _: u64,
+        contents: impl FnOnce() -> io::Result<B>,
+    ) -> io::Result<()> {
+        let key = match &object {
+            ObjectType::Page(hash) => hash.as_bytes(),
+            ObjectType::Blob(hash) => &hash.data,
+            ObjectType::Snapshot => unreachable!("manifest is committed separately"),
+        };
+        repo.hardlink_or_write(parent, key, contents, self)
+    }
 }
 
 pub(crate) fn write_snapshot_file(

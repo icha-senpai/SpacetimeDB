@@ -7,7 +7,7 @@ use std::{
 
 use futures::future;
 use spacetimedb_durability::TxOffset;
-use spacetimedb_fs_utils::dir_trie::{CountCreated, DirTrie};
+use spacetimedb_fs_utils::dir_trie::DirTrie;
 use spacetimedb_lib::{
     bsatn,
     de::{self, Deserializer},
@@ -57,24 +57,20 @@ impl Snapshot {
         parent: Option<&ParentRepo>,
         tables: impl Iterator<Item = &'db mut Table>,
         blobs: BlobScan<'a>,
-        counter: &mut CountCreated,
+        counter: &mut impl common::ObjectWriter,
     ) -> Result<(), SnapshotError> {
+        let (blobs_repo, blobs_parent) = repo.blob_stores(parent);
         common::write_blobs(
-            &repo.blobs,
-            parent.map(|repo| match repo {
-                ParentRepo::V0(repo) => &repo.inner,
-                ParentRepo::V1(repo) => &repo.blobs,
-            }),
+            blobs_repo,
+            blobs_parent,
             |entry| self.0.blobs.push(entry),
             counter,
             blobs,
         )?;
+        let (pages_repo, pages_parent) = repo.page_stores(parent);
         common::write_tables(
-            &repo.pages,
-            parent.map(|repo| match repo {
-                ParentRepo::V0(repo) => &repo.inner,
-                ParentRepo::V1(repo) => &repo.pages,
-            }),
+            pages_repo,
+            pages_parent,
             |entry| self.0.tables.push(entry),
             counter,
             tables,
@@ -138,6 +134,22 @@ pub struct SnapshotRepo {
 }
 
 impl SnapshotRepo {
+    pub(super) fn page_stores<'a>(&'a self, parent: Option<&'a ParentRepo>) -> (&'a DirTrie, Option<&'a DirTrie>) {
+        let source = parent.map(|repo| match repo {
+            ParentRepo::V0(repo) => &repo.inner,
+            ParentRepo::V1(repo) => &repo.pages,
+        });
+        (&self.pages, source)
+    }
+
+    pub(super) fn blob_stores<'a>(&'a self, parent: Option<&'a ParentRepo>) -> (&'a DirTrie, Option<&'a DirTrie>) {
+        let source = parent.map(|repo| match repo {
+            ParentRepo::V0(repo) => &repo.inner,
+            ParentRepo::V1(repo) => &repo.blobs,
+        });
+        (&self.blobs, source)
+    }
+
     pub fn open(dir: &SnapshotDirPath) -> io::Result<Self> {
         let objects = dir.objects();
         let pages = DirTrie::open(objects.pages().0)?;

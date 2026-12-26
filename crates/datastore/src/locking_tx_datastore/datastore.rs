@@ -334,6 +334,7 @@ impl Locking {
         repo: &DynSnapshotRepo,
     ) -> Result<Option<(TxOffset, BoxedPendingSnapshot)>> {
         let mut committed_state = committed_state.write();
+        let locked_at = Instant::now();
         let Some(tx_offset) = committed_state.next_tx_offset.checked_sub(1) else {
             return Ok(None);
         };
@@ -346,6 +347,14 @@ impl Locking {
 
         let (mut tables, blob_store) = committed_state.persistent_tables_and_blob_store();
         let unflushed_snapshot = repo.create_snapshot(&mut tables, blob_store.scan(), tx_offset)?;
+        drop(tables);
+        drop(committed_state);
+        log::info!(
+            "Released snapshot write lock for {:?} at TX offset {} after {:?}",
+            repo.database_identity(),
+            tx_offset,
+            locked_at.elapsed(),
+        );
 
         Ok(Some((tx_offset, unflushed_snapshot)))
     }

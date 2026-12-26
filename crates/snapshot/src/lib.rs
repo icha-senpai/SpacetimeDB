@@ -60,6 +60,7 @@ use std::{
 use tokio::task::spawn_blocking;
 
 mod common;
+mod deferred;
 pub mod remote;
 mod v0;
 mod v1;
@@ -344,10 +345,14 @@ struct UnflushedSnapshotInner {
     snapshot_dir: SnapshotDirPath,
     repo: WritableSnapshot,
     lockfile: Lockfile,
+    deferred: Option<deferred::Writes>,
 }
 
 impl UnflushedSnapshotInner {
     fn sync_all(self) -> Result<SnapshotDirPath, SnapshotError> {
+        if let Some(writes) = self.deferred {
+            writes.finish(&self.repo)?;
+        }
         let root = self.repo.root();
         // Recursively fsync all objects and their parent directories.
         let mut visited = BTreeSet::new();
@@ -572,7 +577,7 @@ impl WritableSnapshot {
         parent: Option<&ParentRepo>,
         tables: impl Iterator<Item = &'db mut Table>,
         blobs: BlobScan<'a>,
-        counter: &mut CountCreated,
+        counter: &mut impl common::ObjectWriter,
     ) -> Result<(), SnapshotError> {
         match &mut self.inner {
             RepoAndManifest::V0 { manifest, repo } => manifest.write_objects(
@@ -959,6 +964,16 @@ impl SnapshotRepository {
         blobs: BlobScan<'b>,
         tx_offset: TxOffset,
     ) -> Result<UnflushedSnapshot, SnapshotError> {
+        self.capture(tables, blobs, tx_offset, 0)
+    }
+
+    fn capture<'db, 'b>(
+        &self,
+        tables: impl Iterator<Item = &'db mut Table>,
+        blobs: BlobScan<'b>,
+        tx_offset: TxOffset,
+        budget_bytes: u64,
+    ) -> Result<UnflushedSnapshot, SnapshotError> {
         // Invalidate equal to or newer than `tx_offset`.
         //
         // This is because snapshots don't currently track the epoch in which
@@ -983,8 +998,6 @@ impl SnapshotRepository {
         // Build the in-memory `Snapshot` object.
         let manifest = self.empty_manifest(tx_offset);
 
-        let mut counter = CountCreated::default();
-
         let mut object_repo = manifest.into_writable(&snapshot_dir)?;
         let parent = object_repo
             .parent()
@@ -992,21 +1005,30 @@ impl SnapshotRepository {
             .ok()
             .flatten()
             .and_then(|parent| parent.can_hardlink_to(&object_repo).then_some(parent));
-        object_repo.write_objects(parent.as_ref(), tables, blobs, &mut counter)?;
-
-        log::info!(
-            "[{}] SNAPSHOT {:0>20}: Hardlinked {} objects and wrote {} objects",
-            self.database_identity,
-            tx_offset,
-            counter.objects_hardlinked,
-            counter.objects_written,
-        );
+        let deferred = if budget_bytes > 0 && matches!(object_repo.inner, RepoAndManifest::V1 { .. }) {
+            let mut writes = deferred::Writes::new(budget_bytes);
+            object_repo.write_objects(parent.as_ref(), tables, blobs, &mut writes)?;
+            writes.parent = parent;
+            Some(writes)
+        } else {
+            let mut counter = CountCreated::default();
+            object_repo.write_objects(parent.as_ref(), tables, blobs, &mut counter)?;
+            log::info!(
+                "[{}] SNAPSHOT {:0>20}: Hardlinked {} objects and wrote {} objects",
+                self.database_identity,
+                tx_offset,
+                counter.objects_hardlinked,
+                counter.objects_written,
+            );
+            None
+        };
 
         Ok(UnflushedSnapshot {
             inner: Some(UnflushedSnapshotInner {
                 snapshot_dir,
                 repo: object_repo,
                 lockfile,
+                deferred,
             }),
         })
     }
@@ -1536,8 +1558,13 @@ impl SnapshotRepo for SnapshotRepository {
         blobs: BlobScan<'b>,
         tx_offset: TxOffset,
     ) -> Result<Self::Pending, SnapshotError> {
-        Ok(Box::new(SnapshotRepository::create_snapshot(
-            self, tables, blobs, tx_offset,
+        // The datastore calls this through DynSnapshotRepo with its write lock held.
+        // The inherent method retains its eager contract for tools and direct callers.
+        Ok(Box::new(self.capture(
+            tables,
+            blobs,
+            tx_offset,
+            deferred::LIMIT_BYTES,
         )?))
     }
 

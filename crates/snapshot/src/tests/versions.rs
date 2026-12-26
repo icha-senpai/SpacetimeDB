@@ -101,6 +101,7 @@ fn capture(
             snapshot_dir: dir.clone(),
             repo: writable,
             lockfile,
+            deferred: None,
         }),
     };
     assert_eq!(pending.tx_offset(), offset);
@@ -199,6 +200,63 @@ fn assert_restored(root: &SnapshotsPath, offset: TxOffset, bytes: &[u8], row: u6
     assert_eq!(rows.next().unwrap()?.to_product_value(), product![row]);
     assert!(rows.next().is_none());
 
+    Ok(())
+}
+
+#[test]
+fn deferred_writes_freeze_the_offset_and_preserve_overflow() -> anyhow::Result<()> {
+    // Full staging, a staged blob with an inline page, and fully inline overflow.
+    for (budget, inline) in [(1024 * 1024, 0), (10, 1), (1, 2)] {
+        let tmp = tempdir()?;
+        let root = SnapshotsPath::from_path_unchecked(tmp.path());
+        let repo = SnapshotRepository::open(root.clone(), Identity::ZERO, 7)?;
+        let storage = TieredDatabaseStorage::empty(TieredStorageConfig::new_for_test());
+        let mut tables = [new_table(TABLE, &storage)];
+        tables[0].insert(storage.blobs(), &product![123_u64])?;
+        storage.blobs().insert(EvictionPolicy::Disk, b"unchanged")?;
+        let pending = repo.capture(tables.iter_mut(), storage.blobs().scan(), OFFSET, budget)?;
+        let dir = root.snapshot_dir(OFFSET);
+        assert!(!dir.snapshot_file(OFFSET).0.exists());
+        assert!(repo.latest_snapshot()?.is_none());
+        let target = &pending.inner.as_ref().unwrap().repo;
+        let written = target.file_paths().filter(|p| p.exists()).count();
+        assert_eq!(written, inline);
+
+        // A later commit may reuse the same page and increment a blob reference.
+        tables[0].insert(storage.blobs(), &product![456_u64])?;
+        storage.blobs().insert(EvictionPolicy::Disk, b"unchanged")?;
+        pending.sync_all()?;
+        let mut snapshot = repo.read_snapshot(OFFSET, &PagePool::new_for_test())?;
+        assert_eq!(snapshot.tx_offset, OFFSET);
+        let blob = snapshot.blob_store.iter().next().unwrap().1;
+        assert_eq!(blob.blob.as_ref(), b"unchanged");
+        assert_eq!(blob.uses.get(), 1);
+        let pages = snapshot.tables.remove(&TABLE).unwrap();
+        let mut restored = new_table(TABLE, &storage);
+        // SAFETY: The snapshot was captured with the same U64 schema.
+        unsafe { restored.set_pages(pages, storage.blobs())? };
+        let mut rows = restored.scan_rows(storage.blobs());
+        assert_eq!(rows.next().unwrap()?.to_product_value(), product![123_u64]);
+        assert!(rows.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_deferred_write_never_publishes_a_manifest() -> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let root = SnapshotsPath::from_path_unchecked(tmp.path());
+    let repo = SnapshotRepository::open(root.clone(), Identity::ZERO, 7)?;
+    let storage = TieredDatabaseStorage::empty(TieredStorageConfig::new_for_test());
+    let mut tables = [new_table(TABLE, &storage)];
+    tables[0].insert(storage.blobs(), &product![123_u64])?;
+    let pending = repo.capture(tables.iter_mut(), storage.blobs().scan(), OFFSET, 1024 * 1024)?;
+    let path = pending.inner.as_ref().unwrap().repo.file_paths().next().unwrap();
+    // A file in place of the shard directory makes the object write fail.
+    fs::write(path.parent().unwrap(), b"not a directory")?;
+    assert!(matches!(pending.sync_all(), Err(SnapshotError::WriteObject { .. })));
+    assert!(!root.snapshot_dir(OFFSET).snapshot_file(OFFSET).0.exists());
+    assert!(repo.latest_snapshot()?.is_none());
     Ok(())
 }
 

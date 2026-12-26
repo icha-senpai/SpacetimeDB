@@ -5,7 +5,7 @@ use std::{
 };
 
 use spacetimedb_durability::TxOffset;
-use spacetimedb_fs_utils::dir_trie::{CountCreated, DirTrie};
+use spacetimedb_fs_utils::dir_trie::DirTrie;
 use spacetimedb_lib::{bsatn, Identity};
 use spacetimedb_paths::server::SnapshotDirPath;
 use spacetimedb_primitives::TableId;
@@ -74,7 +74,7 @@ impl Snapshot {
         parent: Option<&SnapshotRepo>,
         tables: impl Iterator<Item = &'db mut Table>,
         blobs: BlobScan<'a>,
-        counter: &mut CountCreated,
+        counter: &mut impl common::ObjectWriter,
     ) -> Result<(), SnapshotError> {
         let on_blob_write = |entry| self.blobs.push(entry);
         let on_table_write = |entry| self.tables.push(entry);
